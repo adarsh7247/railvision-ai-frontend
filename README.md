@@ -4,7 +4,7 @@ A Multi-Agent RAG assistant that answers Indian Railways passenger queries — r
 
 ## Demo
 
-<video src="demo.mp4" controls width="100%"></video>
+![RailVision AI Demo](demo.mp4)
 
 1. Install dependencies:
    `npm install`
