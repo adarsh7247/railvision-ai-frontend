@@ -4,20 +4,11 @@ import * as React from "react";
 import { Breadcrumb } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Select } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
-import { Mic, MicOff, Volume2, Bot, Radio, Square } from "lucide-react";
+import { Mic, MicOff, Volume2, Bot, Radio } from "lucide-react";
 
-const SUPPORTED_LANGUAGES = [
-  { value: "en-IN", label: "English (India)" },
-  { value: "hi-IN", label: "Hindi (हिंदी)" },
-  { value: "bn-IN", label: "Bengali (বাংলা)" },
-  { value: "ta-IN", label: "Tamil (தமிழ்)" },
-  { value: "te-IN", label: "Telugu (తెలుగు)" },
-  { value: "mr-IN", label: "Marathi (मराठी)" },
-  { value: "gu-IN", label: "Gujarati (ગુજરાતી)" },
-];
+const DEFAULT_LANGUAGE = "hi-IN";
 
 type VoiceState = "idle" | "listening" | "processing" | "speaking";
 
@@ -50,12 +41,96 @@ declare global {
   }
 }
 
-const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const API_BASE_URL = (
+  process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000"
+).replace(/\/$/, "");
 const RAG_ENDPOINT = `${API_BASE_URL}/api/rag/query/`;
+
+/* =========================================================
+   HELPER: RENDER INLINE **BOLD** TEXT
+========================================================= */
+function renderInlineBold(text: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, i) => {
+    if (part.startsWith("**") && part.endsWith("**")) {
+      return (
+        <strong key={i} className="font-semibold text-slate-900 dark:text-white">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <React.Fragment key={i}>{part}</React.Fragment>;
+  });
+}
+
+/* =========================================================
+   HELPER: STRUCTURED MARKDOWN RESPONSE RENDERER
+========================================================= */
+function FormattedResponse({ content }: { content: string }) {
+  // Normalize inline markdown tokens onto clean lines if backend returned single-line markdown
+  const normalized = content
+    .replace(/\s+(#{2,3}\s+)/g, "\n$1")
+    .replace(/\s+(-\s+\*\*)/g, "\n$1")
+    .replace(/\s+(>\s+)/g, "\n$1");
+
+  const lines = normalized
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  return (
+    <div className="space-y-2.5 text-xs leading-relaxed text-slate-800 dark:text-slate-200 sm:text-sm">
+      {lines.map((line, index) => {
+        if (line.startsWith("### ")) {
+          return (
+            <h4
+              key={index}
+              className="pt-1 text-sm font-bold text-slate-900 dark:text-slate-100"
+            >
+              {renderInlineBold(line.replace(/^###\s+/, ""))}
+            </h4>
+          );
+        }
+
+        if (line.startsWith("## ")) {
+          return (
+            <h3
+              key={index}
+              className="text-base font-bold text-slate-900 dark:text-white"
+            >
+              {renderInlineBold(line.replace(/^##\s+/, ""))}
+            </h3>
+          );
+        }
+
+        if (line.startsWith("- ") || line.startsWith("* ")) {
+          return (
+            <div key={index} className="flex items-start gap-2 pl-1">
+              <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600 dark:bg-blue-400" />
+              <span>{renderInlineBold(line.replace(/^[-*]\s+/, ""))}</span>
+            </div>
+          );
+        }
+
+        if (line.startsWith("> ")) {
+          return (
+            <div
+              key={index}
+              className="mt-2 rounded-lg border-l-4 border-amber-500 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-400 dark:bg-amber-950/40 dark:text-amber-200"
+            >
+              {renderInlineBold(line.replace(/^>\s+/, ""))}
+            </div>
+          );
+        }
+
+        return <p key={index}>{renderInlineBold(line)}</p>;
+      })}
+    </div>
+  );
+}
 
 export default function VoiceAssistantPage() {
   const { toast } = useToast();
-  const [language, setLanguage] = React.useState("hi-IN");
   const [voiceState, setVoiceState] = React.useState<VoiceState>("idle");
   const [transcript, setTranscript] = React.useState("");
   const [response, setResponse] = React.useState(
@@ -68,6 +143,7 @@ export default function VoiceAssistantPage() {
   const transcriptRef = React.useRef("");
   const shouldSubmitOnEndRef = React.useRef(false);
   const requestInProgressRef = React.useRef(false);
+  const hasErrorRef = React.useRef(false);
 
   const stopSpeaking = React.useCallback(() => {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
@@ -76,40 +152,47 @@ export default function VoiceAssistantPage() {
     setVoiceState((current) => (current === "speaking" ? "idle" : current));
   }, []);
 
-  const speakAnswer = React.useCallback(
-    (text: string) => {
-      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-        setVoiceState("idle");
-        return;
-      }
+  const speakAnswer = React.useCallback((text: string) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setVoiceState("idle");
+      return;
+    }
 
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = language;
-      utterance.rate = 0.92;
-      utterance.pitch = 1;
+    // Strip markdown symbols so TTS speaks smoothly
+    const cleanSpeechText = text
+      .replace(/#{1,6}\s*/g, "")
+      .replace(/\*\*/g, "")
+      .replace(/>\s*/g, "")
+      .replace(/[-*]\s+/g, ", ");
 
-      const chooseVoice = () => {
-        const voices = window.speechSynthesis.getVoices();
-        const exact = voices.find((voice) => voice.lang.toLowerCase() === language.toLowerCase());
-        const regional = voices.find((voice) =>
-          voice.lang.toLowerCase().startsWith(language.split("-")[0].toLowerCase())
-        );
-        const selected = exact || regional;
-        if (selected) utterance.voice = selected;
-      };
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(cleanSpeechText);
+    utterance.lang = DEFAULT_LANGUAGE;
+    utterance.rate = 0.92;
+    utterance.pitch = 1;
 
-      chooseVoice();
-      utterance.onstart = () => setVoiceState("speaking");
-      utterance.onend = () => setVoiceState("idle");
-      utterance.onerror = () => setVoiceState("idle");
+    const chooseVoice = () => {
+      const voices = window.speechSynthesis.getVoices();
+      const exact = voices.find(
+        (voice) => voice.lang.toLowerCase() === DEFAULT_LANGUAGE.toLowerCase()
+      );
+      const regional = voices.find((voice) =>
+        voice.lang
+          .toLowerCase()
+          .startsWith(DEFAULT_LANGUAGE.split("-")[0].toLowerCase())
+      );
+      const selected = exact || regional;
+      if (selected) utterance.voice = selected;
+    };
 
-      // Some browsers load available voices asynchronously.
-      window.speechSynthesis.onvoiceschanged = chooseVoice;
-      window.speechSynthesis.speak(utterance);
-    },
-    [language]
-  );
+    chooseVoice();
+    utterance.onstart = () => setVoiceState("speaking");
+    utterance.onend = () => setVoiceState("idle");
+    utterance.onerror = () => setVoiceState("idle");
+
+    window.speechSynthesis.onvoiceschanged = chooseVoice;
+    window.speechSynthesis.speak(utterance);
+  }, []);
 
   const processVoiceQuery = React.useCallback(
     async (rawQuery: string) => {
@@ -136,7 +219,7 @@ export default function VoiceAssistantPage() {
             body: JSON.stringify({
               question: query,
               query,
-              language,
+              language: DEFAULT_LANGUAGE,
             }),
             signal: controller.signal,
           });
@@ -148,7 +231,9 @@ export default function VoiceAssistantPage() {
 
         if (!apiResponse.ok) {
           const message =
-            data?.error || data?.detail || data?.message ||
+            data?.error ||
+            data?.detail ||
+            data?.message ||
             `Backend request failed (${apiResponse.status}).`;
           throw new Error(message);
         }
@@ -176,7 +261,9 @@ export default function VoiceAssistantPage() {
             : "Voice query process nahi ho saki.";
 
         setError(message);
-        setResponse("Maaf kijiye, abhi aapka jawab nahi mil saka. Backend connection check karke dobara try karein.");
+        setResponse(
+          "Maaf kijiye, abhi aapka jawab nahi mil saka. Backend connection check karke dobara try karein."
+        );
         setVoiceState("idle");
         toast({
           title: "Voice Assistant Error",
@@ -187,16 +274,17 @@ export default function VoiceAssistantPage() {
         requestInProgressRef.current = false;
       }
     },
-    [language, speakAnswer, toast]
+    [speakAnswer, toast]
   );
 
-  const startListening = React.useCallback(() => {
+  const startListening = React.useCallback(async () => {
     if (typeof window === "undefined") return;
 
     stopSpeaking();
     setError("");
     setTranscript("");
     transcriptRef.current = "";
+    hasErrorRef.current = false;
     shouldSubmitOnEndRef.current = true;
 
     const SpeechRecognitionConstructor =
@@ -207,7 +295,29 @@ export default function VoiceAssistantPage() {
       setVoiceState("idle");
       toast({
         title: "Speech recognition not supported",
-        description: "Chrome ya Edge browser use karein, ya neeche text input se question bhejein.",
+        description:
+          "Google Chrome browser use karein, ya neeche text input se question bhejein.",
+        type: "error",
+      });
+      return;
+    }
+
+    try {
+      if (navigator.mediaDevices?.getUserMedia) {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+        });
+        stream.getTracks().forEach((track) => track.stop());
+      }
+    } catch {
+      shouldSubmitOnEndRef.current = false;
+      setVoiceState("idle");
+      const msg =
+        "Laptop microphone access nahi mil raha. Windows Sound Settings ya browser permission check karein.";
+      setError(msg);
+      toast({
+        title: "Microphone Hardware Error",
+        description: msg,
         type: "error",
       });
       return;
@@ -215,36 +325,47 @@ export default function VoiceAssistantPage() {
 
     try {
       const recognition = new SpeechRecognitionConstructor();
-      recognition.lang = language;
-      recognition.continuous = false;
+      recognition.lang = DEFAULT_LANGUAGE;
+      recognition.continuous = true;
       recognition.interimResults = true;
       recognitionRef.current = recognition;
 
       recognition.onresult = (event) => {
         let combined = "";
         for (let index = 0; index < event.results.length; index += 1) {
-          combined += event.results[index][0].transcript;
+          combined += event.results[index][0].transcript + " ";
         }
-        transcriptRef.current = combined.trim();
-        setTranscript(combined.trim());
+        const cleaned = combined.trim();
+        transcriptRef.current = cleaned;
+        setTranscript(cleaned);
       };
 
       recognition.onerror = (event) => {
+        hasErrorRef.current = true;
         shouldSubmitOnEndRef.current = false;
         setVoiceState("idle");
+
+        const errCode = event.error || "unknown";
         const message =
-          event.error === "not-allowed"
-            ? "Microphone permission blocked hai. Browser address bar se microphone allow karein."
-            : event.error === "no-speech"
-              ? "Koi speech detect nahi hui. Microphone ke paas clearly bolkar dobara try karein."
-              : `Speech recognition error: ${event.error || "unknown"}`;
+          errCode === "not-allowed" || errCode === "service-not-allowed"
+            ? "Microphone permission blocked hai. Browser address bar se allow karein."
+            : errCode === "audio-capture"
+              ? "Microphone hardware se audio nahi aa raha. Windows Input Mic check karein."
+              : errCode === "network"
+                ? "Browser Speech server connect nahi ho pa raha. Google Chrome mein kholein ya neeche Text Input use karein."
+                : errCode === "no-speech"
+                  ? "Koi awaaz record nahi hui. Mic ke paas bolkar dubara try karein."
+                  : `Speech recognition error: ${errCode}`;
+
         setError(message);
-        toast({ title: "Microphone Error", description: message, type: "error" });
+        toast({ title: "Voice Error", description: message, type: "error" });
       };
 
       recognition.onend = () => {
         recognitionRef.current = null;
         setVoiceState("idle");
+
+        if (hasErrorRef.current) return;
 
         if (!shouldSubmitOnEndRef.current) return;
         shouldSubmitOnEndRef.current = false;
@@ -260,17 +381,22 @@ export default function VoiceAssistantPage() {
       setVoiceState("listening");
       recognition.start();
     } catch (err) {
+      hasErrorRef.current = true;
       shouldSubmitOnEndRef.current = false;
       setVoiceState("idle");
-      const message = err instanceof Error ? err.message : "Microphone start nahi ho saka.";
+      const message =
+        err instanceof Error ? err.message : "Microphone start nahi ho saka.";
       setError(message);
-      toast({ title: "Microphone Error", description: message, type: "error" });
+      toast({
+        title: "Microphone Error",
+        description: message,
+        type: "error",
+      });
     }
-  }, [language, processVoiceQuery, stopSpeaking, toast]);
+  }, [processVoiceQuery, stopSpeaking, toast]);
 
   const stopListening = React.useCallback(() => {
     if (!recognitionRef.current) return;
-    // onend submits the latest transcript captured in transcriptRef.
     recognitionRef.current.stop();
   }, []);
 
@@ -280,7 +406,7 @@ export default function VoiceAssistantPage() {
     } else if (voiceState === "speaking") {
       stopSpeaking();
     } else if (voiceState !== "processing") {
-      startListening();
+      void startListening();
     }
   };
 
@@ -306,31 +432,14 @@ export default function VoiceAssistantPage() {
     <div className="mx-auto max-w-3xl space-y-6">
       <Breadcrumb items={[{ label: "Voice Assistant" }]} />
 
-      <div className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-4 dark:border-slate-800 sm:flex-row sm:items-center">
-        <div>
-          <h1 className="flex items-center gap-2 text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-2xl">
-            <Radio className="h-6 w-6 text-blue-600 dark:text-blue-400" />
-            <span>Voice Passenger Assistant</span>
-          </h1>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 sm:text-sm">
-            Ask questions about railway stations, platforms and facilities.
-          </p>
-        </div>
-
-        <div className="w-52">
-          <Select
-            value={language}
-            onChange={(event) => {
-              setLanguage(event.target.value);
-              toast({
-                title: "Language Updated",
-                description: `Speech language set to ${event.target.options[event.target.selectedIndex].text}`,
-                type: "info",
-              });
-            }}
-            options={SUPPORTED_LANGUAGES}
-          />
-        </div>
+      <div className="border-b border-slate-200 pb-4 dark:border-slate-800">
+        <h1 className="flex items-center gap-2 text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-2xl">
+          <Radio className="h-6 w-6 text-blue-600 dark:text-blue-400" />
+          <span>Voice Passenger Assistant</span>
+        </h1>
+        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 sm:text-sm">
+          Ask questions about railway stations, platforms and facilities.
+        </p>
       </div>
 
       <Card className="relative overflow-hidden p-8 text-center sm:p-12">
@@ -391,7 +500,7 @@ export default function VoiceAssistantPage() {
           {voiceState === "idle"
             ? "Tap the microphone and ask your question"
             : voiceState === "listening"
-              ? "Listening... tap the microphone again to finish"
+              ? "Listening... tap the red button again after speaking to send"
               : voiceState === "processing"
                 ? "Searching station database and RAG documents..."
                 : "Playing audio response. Tap to stop."}
@@ -411,7 +520,9 @@ export default function VoiceAssistantPage() {
 
         {transcript && (
           <div className="mx-auto mt-8 max-w-xl rounded-xl border border-slate-200 bg-slate-50 p-4 text-left dark:border-slate-800 dark:bg-slate-800/60">
-            <p className="text-[10px] font-bold uppercase text-slate-400">Captured Speech Transcript</p>
+            <p className="text-[10px] font-bold uppercase text-slate-400">
+              Captured Speech Transcript
+            </p>
             <p className="mt-1 text-sm font-medium text-slate-900 dark:text-slate-100">
               “{transcript}”
             </p>
@@ -419,7 +530,7 @@ export default function VoiceAssistantPage() {
         )}
 
         <div className="mx-auto mt-4 max-w-xl rounded-xl border border-blue-100 bg-blue-50/60 p-5 text-left dark:border-blue-900/60 dark:bg-blue-950/40">
-          <div className="mb-2 flex items-center justify-between border-b border-blue-100 pb-2 dark:border-blue-900/60">
+          <div className="mb-3 flex items-center justify-between border-b border-blue-100 pb-2 dark:border-blue-900/60">
             <span className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400">
               <Bot className="h-3.5 w-3.5" />
               RailVision Voice Response
@@ -428,9 +539,7 @@ export default function VoiceAssistantPage() {
               Django RAG
             </Badge>
           </div>
-          <p className="text-xs leading-relaxed text-slate-800 dark:text-slate-200 sm:text-sm">
-            {response}
-          </p>
+          <FormattedResponse content={response} />
         </div>
 
         {error && (
@@ -452,7 +561,11 @@ export default function VoiceAssistantPage() {
             placeholder="Type your railway question..."
             className="h-10 min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 text-xs focus:ring-2 focus:ring-[#0B2545] dark:border-slate-700 dark:bg-slate-900"
           />
-          <Button type="submit" size="sm" disabled={!textFallback.trim() || voiceState === "processing"}>
+          <Button
+            type="submit"
+            size="sm"
+            disabled={!textFallback.trim() || voiceState === "processing"}
+          >
             Send
           </Button>
         </form>

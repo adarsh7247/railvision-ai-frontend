@@ -125,13 +125,7 @@ const stats = [
     color: "text-blue-600",
     bg: "bg-blue-100",
   },
-  {
-    key: "total_platforms",
-    label: "Total Platforms",
-    icon: Layers,
-    color: "text-indigo-600",
-    bg: "bg-indigo-100",
-  },
+ 
   {
     key: "total_facilities",
     label: "Total Facilities",

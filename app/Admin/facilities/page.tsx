@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useCallback } from "react";
 import {
   Plus,
   Search,
@@ -18,7 +18,99 @@ import {
   Navigation,
   Accessibility,
   Save,
+  Loader2,
 } from "lucide-react";
+
+/* =========================================================
+   API & JWT HELPER (Connected to Django Backend)
+========================================================= */
+
+const API_BASE_URL =
+  process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+
+let adminRefreshPromise: Promise<string> | null = null;
+
+function clearAdminSessionAndRedirect() {
+  sessionStorage.removeItem("adminAccessToken");
+  sessionStorage.removeItem("adminRefreshToken");
+  sessionStorage.removeItem("adminUser");
+  sessionStorage.removeItem("accessToken");
+  sessionStorage.removeItem("access");
+  window.location.replace("/Admin/Login");
+}
+
+async function refreshAdminAccessToken(): Promise<string> {
+  if (!adminRefreshPromise) {
+    adminRefreshPromise = (async () => {
+      const refresh = sessionStorage.getItem("adminRefreshToken");
+      if (!refresh) {
+        clearAdminSessionAndRedirect();
+        throw new Error("Admin session expired. Please log in again.");
+      }
+
+      const response = await fetch(`${API_BASE_URL}/api/auth/token/refresh/`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh }),
+        cache: "no-store",
+      });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok || !data.access) {
+        clearAdminSessionAndRedirect();
+        throw new Error("Admin session expired. Please log in again.");
+      }
+
+      sessionStorage.setItem("adminAccessToken", data.access);
+      if (data.refresh) {
+        sessionStorage.setItem("adminRefreshToken", data.refresh);
+      }
+
+      return data.access as string;
+    })().finally(() => {
+      adminRefreshPromise = null;
+    });
+  }
+
+  return adminRefreshPromise;
+}
+
+async function adminFetch(path: string, options: RequestInit = {}) {
+  let token = sessionStorage.getItem("adminAccessToken");
+
+  if (!token) {
+    token = await refreshAdminAccessToken();
+  }
+
+  const makeRequest = (accessToken: string) => {
+    const headers = new Headers(options.headers);
+    headers.set("Authorization", `Bearer ${accessToken}`);
+    if (options.body && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+
+    return fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      headers,
+      cache: "no-store",
+    });
+  };
+
+  const tokenUsedForRequest = token;
+  let response = await makeRequest(tokenUsedForRequest);
+
+  if (response.status === 401) {
+    const latestToken = sessionStorage.getItem("adminAccessToken");
+    token =
+      latestToken && latestToken !== tokenUsedForRequest
+        ? latestToken
+        : await refreshAdminAccessToken();
+    response = await makeRequest(token);
+  }
+
+  return response;
+}
 
 /* =========================================================
    TYPES
@@ -26,16 +118,34 @@ import {
 
 type Availability = "Available" | "Unavailable" | "Temporarily Closed";
 
-type AccessibilityStatus = "Accessible" | "Partially Accessible" | "Not Accessible";
+type AccessibilityStatus =
+  | "Accessible"
+  | "Partially Accessible"
+  | "Not Accessible";
 
 type VerificationStatus = "Verified" | "Pending" | "Rejected";
 
+interface StationItem {
+  id: number;
+  station_code: string;
+  station_name: string;
+}
+
+interface PlatformItem {
+  id: number;
+  station: number;
+  platform_number: number;
+  name?: string;
+}
+
 interface Facility {
   id: number;
+  stationId: number | "";
   station: string;
   stationCode: string;
   facilityType: string;
   facilityName: string;
+  platformId: number | "";
   platform: string;
   location: string;
   latitude: string;
@@ -53,22 +163,6 @@ interface Facility {
 /* =========================================================
    CONSTANTS
 ========================================================= */
-
-const stationOptions = [
-  { name: "Bhopal Junction", code: "BPL" },
-  { name: "Rani Kamlapati", code: "RKMP" },
-  { name: "Indore Junction", code: "INDB" },
-  { name: "Ujjain Junction", code: "UJN" },
-  { name: "Jabalpur Junction", code: "JBP" },
-  { name: "Itarsi Junction", code: "ET" },
-  { name: "Katni Junction", code: "KTE" },
-  { name: "Satna Junction", code: "STA" },
-  { name: "Saugor Railway Station", code: "SGO" },
-  { name: "Khandwa Junction", code: "KNW" },
-  { name: "Burhanpur Railway Station", code: "BAU" },
-  { name: "Nagda Junction", code: "NAD" },
-  { name: "Rewa Railway Station", code: "REWA" },
-];
 
 const facilityTypes = [
   "Toilet",
@@ -98,18 +192,17 @@ const facilityTypes = [
   "Exit",
   "Wi-Fi",
   "Charging Point",
+  "Other",
 ];
-
-/* =========================================================
-   EMPTY FORM
-========================================================= */
 
 const emptyFacility: Facility = {
   id: 0,
+  stationId: "",
   station: "",
   stationCode: "",
-  facilityType: "",
+  facilityType: "Waiting Room",
   facilityName: "",
+  platformId: "",
   platform: "",
   location: "",
   latitude: "",
@@ -125,45 +218,61 @@ const emptyFacility: Facility = {
 };
 
 /* =========================================================
+   HELPER: MAP DJANGO JSON -> FRONTEND FACILITY
+========================================================= */
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function mapApiFacilityToFrontend(item: any): Facility {
+  const formatTime = (t: string | null | undefined) =>
+    t ? String(t).slice(0, 5) : "";
+
+  const formatDate = (d: string | null | undefined) =>
+    d ? String(d).split("T")[0] : new Date().toISOString().split("T")[0];
+
+  return {
+    id: item.id,
+    stationId: item.station ?? "",
+    station: item.station_name || "Unknown Station",
+    stationCode: item.station_code || "",
+    facilityType: item.facility_type || "Other",
+    facilityName: item.facility_name || "",
+    platformId: item.platform ?? "",
+    platform: item.platform_number ? `Platform ${item.platform_number}` : "",
+    location: item.location || "",
+    latitude:
+      item.latitude !== null && item.latitude !== undefined
+        ? String(item.latitude)
+        : "",
+    longitude:
+      item.longitude !== null && item.longitude !== undefined
+        ? String(item.longitude)
+        : "",
+    availability: (item.availability as Availability) || "Available",
+    accessibility:
+      (item.accessibility_status as AccessibilityStatus) ||
+      (item.accessibility ? "Accessible" : "Not Accessible"),
+    openingTime: formatTime(item.opening_time),
+    closingTime: formatTime(item.closing_time),
+    description: item.description || "",
+    source: item.source || "",
+    verificationStatus:
+      (item.verification_status as VerificationStatus) || "Pending",
+    lastVerified: formatDate(item.last_verified || item.updated_at),
+  };
+}
+
+/* =========================================================
    PAGE
 ========================================================= */
 
-const FACILITY_STORAGE_KEY = "railway-admin-facilities-v2";
-
 export default function FacilityManagementPage() {
-  const [facilities, setFacilities] =
-    useState<Facility[]>([]);
-  const [storageReady, setStorageReady] = useState(false);
+  const [facilities, setFacilities] = useState<Facility[]>([]);
+  const [stations, setStations] = useState<StationItem[]>([]);
+  const [platforms, setPlatforms] = useState<PlatformItem[]>([]);
 
-  // Restore saved facility records once after the page mounts.
-  useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(FACILITY_STORAGE_KEY);
-      if (saved) {
-        const parsed: unknown = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          setFacilities(parsed as Facility[]);
-        }
-      }
-    } catch (error) {
-      console.error("Unable to load saved facilities:", error);
-    } finally {
-      setStorageReady(true);
-    }
-  }, []);
-
-  // Persist add/edit/delete changes in this browser (frontend-only).
-  useEffect(() => {
-    if (!storageReady) return;
-    try {
-      window.localStorage.setItem(
-        FACILITY_STORAGE_KEY,
-        JSON.stringify(facilities)
-      );
-    } catch (error) {
-      console.error("Unable to save facilities:", error);
-    }
-  }, [facilities, storageReady]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [apiError, setApiError] = useState("");
 
   const [search, setSearch] = useState("");
   const [stationFilter, setStationFilter] = useState("All");
@@ -176,11 +285,64 @@ export default function FacilityManagementPage() {
     "add" | "edit" | "view" | "delete" | null
   >(null);
 
-  const [selectedFacility, setSelectedFacility] =
-    useState<Facility | null>(null);
+  const [selectedFacility, setSelectedFacility] = useState<Facility | null>(
+    null
+  );
 
-  const [formData, setFormData] =
-    useState<Facility>(emptyFacility);
+  const [formData, setFormData] = useState<Facility>(emptyFacility);
+
+  /* =========================================================
+     LOAD FACILITIES, STATIONS & PLATFORMS FROM BACKEND
+  ========================================================= */
+
+  const loadAllData = useCallback(async () => {
+    setLoading(true);
+    setApiError("");
+
+    try {
+      const [facRes, stRes, plRes] = await Promise.all([
+        adminFetch("/api/admin/facilities/", { method: "GET" }),
+        adminFetch("/api/stations/", { method: "GET" }),
+        adminFetch("/api/platforms/", { method: "GET" }),
+      ]);
+
+      const [facData, stData, plData] = await Promise.all([
+        facRes.json(),
+        stRes.json(),
+        plRes.json(),
+      ]);
+
+      if (!facRes.ok) {
+        throw new Error(
+          facData.detail || facData.message || "Failed to load facilities."
+        );
+      }
+
+      if (Array.isArray(facData.results)) {
+        setFacilities(facData.results.map(mapApiFacilityToFrontend));
+      }
+
+      if (stRes.ok && Array.isArray(stData.results)) {
+        setStations(stData.results);
+      }
+
+      if (plRes.ok && Array.isArray(plData.results)) {
+        setPlatforms(plData.results);
+      }
+    } catch (err) {
+      setApiError(
+        err instanceof Error
+          ? err.message
+          : "Unable to connect to Django backend."
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAllData();
+  }, [loadAllData]);
 
   /* =========================================================
      FILTER
@@ -199,31 +361,20 @@ export default function FacilityManagementPage() {
         facility.location.toLowerCase().includes(query);
 
       const matchesStation =
-        stationFilter === "All" ||
-        facility.stationCode === stationFilter;
+        stationFilter === "All" || facility.stationCode === stationFilter;
 
       const matchesType =
-        typeFilter === "All" ||
-        facility.facilityType === typeFilter;
+        typeFilter === "All" || facility.facilityType === typeFilter;
 
       const matchesStatus =
         statusFilter === "All" ||
         facility.verificationStatus === statusFilter;
 
       return (
-        matchesSearch &&
-        matchesStation &&
-        matchesType &&
-        matchesStatus
+        matchesSearch && matchesStation && matchesType && matchesStatus
       );
     });
-  }, [
-    facilities,
-    search,
-    stationFilter,
-    typeFilter,
-    statusFilter,
-  ]);
+  }, [facilities, search, stationFilter, typeFilter, statusFilter]);
 
   /* =========================================================
      STATS
@@ -248,8 +399,12 @@ export default function FacilityManagementPage() {
   ========================================================= */
 
   const openAddModal = () => {
+    const defaultStation = stations[0];
     setFormData({
       ...emptyFacility,
+      stationId: defaultStation ? defaultStation.id : "",
+      station: defaultStation ? defaultStation.station_name : "",
+      stationCode: defaultStation ? defaultStation.station_code : "",
       lastVerified: new Date().toISOString().split("T")[0],
     });
 
@@ -292,29 +447,50 @@ export default function FacilityManagementPage() {
     }));
   };
 
-  const handleStationChange = (value: string) => {
-    const selected = stationOptions.find(
-      (station) => station.name === value
-    );
+  const handleStationChange = (stationIdStr: string) => {
+    const idNum = Number(stationIdStr);
+    const selected = stations.find((s) => s.id === idNum);
 
     setFormData((prev) => ({
       ...prev,
-      station: value,
-      stationCode: selected?.code || "",
+      stationId: selected ? selected.id : "",
+      station: selected?.station_name || "",
+      stationCode: selected?.station_code || "",
+      platformId: "",
+      platform: "",
     }));
   };
 
+  const handlePlatformChange = (platformIdStr: string) => {
+    if (!platformIdStr) {
+      setFormData((prev) => ({ ...prev, platformId: "", platform: "" }));
+      return;
+    }
+    const idNum = Number(platformIdStr);
+    const selected = platforms.find((p) => p.id === idNum);
+    setFormData((prev) => ({
+      ...prev,
+      platformId: selected ? selected.id : "",
+      platform: selected ? `Platform ${selected.platform_number}` : "",
+    }));
+  };
+
+  // Platforms belonging to the currently selected station in modal
+  const stationPlatforms = useMemo(() => {
+    if (!formData.stationId) return [];
+    return platforms.filter((p) => p.station === Number(formData.stationId));
+  }, [platforms, formData.stationId]);
+
   /* =========================================================
-     ADD / EDIT
+     ADD / EDIT -> DJANGO POSTGRESQL API
   ========================================================= */
 
-  const handleSave = () => {
+  const handleSave = async () => {
     const name = formData.facilityName.trim();
     const location = formData.location.trim();
 
-    if (!formData.station || !formData.stationCode || !name ||
-        !formData.facilityType || !location) {
-      alert("Please fill all required fields.");
+    if (!formData.stationId || !name || !formData.facilityType || !location) {
+      alert("Please fill all required fields (Station, Type, Name, Location).");
       return;
     }
 
@@ -335,55 +511,120 @@ export default function FacilityManagementPage() {
       return;
     }
 
-    if (formData.openingTime && formData.closingTime &&
-        formData.openingTime > formData.closingTime) {
+    if (
+      formData.openingTime &&
+      formData.closingTime &&
+      formData.openingTime > formData.closingTime
+    ) {
       alert("Closing time must be after opening time.");
       return;
     }
 
-    const normalizedFacility: Facility = {
-      ...formData,
-      facilityName: name,
+    const payload = {
+      station: Number(formData.stationId),
+      platform: formData.platformId ? Number(formData.platformId) : null,
+      facility_type: formData.facilityType,
+      facility_name: name,
       location,
-      latitude,
-      longitude,
-      source: formData.source.trim(),
+      latitude: latitude ? Number(latitude) : null,
+      longitude: longitude ? Number(longitude) : null,
+      availability: formData.availability,
+      accessibility: formData.accessibility !== "Not Accessible",
+      accessibility_status: formData.accessibility,
+      opening_time: formData.openingTime || null,
+      closing_time: formData.closingTime || null,
       description: formData.description.trim(),
+      source: formData.source.trim(),
+      verification_status: formData.verificationStatus,
     };
 
-    if (modal === "add") {
-      setFacilities((prev) => [
-        { ...normalizedFacility, id: Date.now() },
-        ...prev,
-      ]);
-    } else if (modal === "edit") {
-      setFacilities((prev) =>
-        prev.map((facility) =>
-          facility.id === normalizedFacility.id
-            ? normalizedFacility
-            : facility
-        )
-      );
-    }
+    setSaving(true);
+    try {
+      const isAdd = modal === "add";
+      const url = isAdd
+        ? "/api/admin/facilities/"
+        : `/api/admin/facilities/${formData.id}/`;
+      const method = isAdd ? "POST" : "PATCH";
 
-    closeModal();
+      const response = await adminFetch(url, {
+        method,
+        body: JSON.stringify(payload),
+      });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        const errMsg =
+          data.message ||
+          data.detail ||
+          (typeof data === "object"
+            ? Object.entries(data)
+              .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`)
+              .join(" | ")
+            : "Failed to save facility.");
+        throw new Error(errMsg);
+      }
+
+      if (data.facility) {
+        const mapped = mapApiFacilityToFrontend(data.facility);
+        if (isAdd) {
+          setFacilities((prev) => [mapped, ...prev]);
+        } else {
+          setFacilities((prev) =>
+            prev.map((f) => (f.id === mapped.id ? mapped : f))
+          );
+        }
+      } else {
+        await loadAllData();
+      }
+
+      closeModal();
+    } catch (err) {
+      alert(
+        err instanceof Error
+          ? err.message
+          : "Error saving facility to backend."
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   /* =========================================================
-     DELETE
+     DELETE -> DJANGO POSTGRESQL API
   ========================================================= */
 
-  const handleDelete = () => {
+  const handleDelete = async () => {
     if (!selectedFacility) return;
 
-    setFacilities((prev) =>
-      prev.filter(
-        (facility) =>
-          facility.id !== selectedFacility.id
-      )
-    );
+    setSaving(true);
+    try {
+      const response = await adminFetch(
+        `/api/admin/facilities/${selectedFacility.id}/`,
+        { method: "DELETE" }
+      );
 
-    closeModal();
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(
+          data.message || data.detail || "Failed to delete facility."
+        );
+      }
+
+      setFacilities((prev) =>
+        prev.filter((facility) => facility.id !== selectedFacility.id)
+      );
+      closeModal();
+    } catch (err) {
+      alert(
+        err instanceof Error
+          ? err.message
+          : "Error deleting facility from backend."
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   /* =========================================================
@@ -409,9 +650,7 @@ export default function FacilityManagementPage() {
             <Building2 size={16} />
             <span>Admin</span>
             <span>/</span>
-            <span className="text-slate-700">
-              Facility Management
-            </span>
+            <span className="text-slate-700">Facility Management</span>
           </div>
 
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
@@ -419,8 +658,8 @@ export default function FacilityManagementPage() {
           </h1>
 
           <p className="mt-1 text-sm text-slate-500">
-            Manage station facilities, accessibility and
-            verification records.
+            Manage station facilities, accessibility and verification records in
+            PostgreSQL.
           </p>
         </div>
 
@@ -433,6 +672,15 @@ export default function FacilityManagementPage() {
         </button>
       </div>
 
+      {apiError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+        >
+          {apiError}
+        </div>
+      )}
+
       {/* =====================================================
           SUMMARY CARDS
       ===================================================== */}
@@ -442,7 +690,7 @@ export default function FacilityManagementPage() {
           title="Total Facilities"
           value={totalFacilities}
           icon={Building2}
-          description="All facility records"
+          description="Live database records"
         />
 
         <SummaryCard
@@ -489,19 +737,16 @@ export default function FacilityManagementPage() {
 
           <button
             onClick={() => setShowFilters((prev) => !prev)}
-            className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-medium transition ${
-              showFilters
+            className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-medium transition ${showFilters
                 ? "border-blue-200 bg-blue-50 text-blue-700"
                 : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-            }`}
+              }`}
           >
             <SlidersHorizontal size={17} />
             Filters
             <ChevronDown
               size={16}
-              className={`transition ${
-                showFilters ? "rotate-180" : ""
-              }`}
+              className={`transition ${showFilters ? "rotate-180" : ""}`}
             />
           </button>
 
@@ -509,13 +754,13 @@ export default function FacilityManagementPage() {
             stationFilter !== "All" ||
             typeFilter !== "All" ||
             statusFilter !== "All") && (
-            <button
-              onClick={resetFilters}
-              className="rounded-xl px-3 py-2.5 text-sm font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
-            >
-              Clear
-            </button>
-          )}
+              <button
+                onClick={resetFilters}
+                className="rounded-xl px-3 py-2.5 text-sm font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
+              >
+                Clear
+              </button>
+            )}
         </div>
 
         {showFilters && (
@@ -526,9 +771,9 @@ export default function FacilityManagementPage() {
               onChange={setStationFilter}
               options={[
                 { value: "All", label: "All Stations" },
-                ...stationOptions.map((station) => ({
-                  value: station.code,
-                  label: `${station.name} (${station.code})`,
+                ...stations.map((station) => ({
+                  value: station.station_code,
+                  label: `${station.station_name} (${station.station_code})`,
                 })),
               ]}
             />
@@ -574,28 +819,29 @@ export default function FacilityManagementPage() {
       </div>
 
       {/* =====================================================
-          RESULT COUNT
+          RESULT COUNT / LOADING
       ===================================================== */}
 
-      {!storageReady && (
-        <p className="text-xs text-slate-400" role="status">
-          Loading saved facility records...
-        </p>
+      {loading ? (
+        <div className="flex items-center gap-2 text-sm text-slate-500">
+          <Loader2 size={16} className="animate-spin text-blue-600" />
+          <span>Loading facilities from PostgreSQL database...</span>
+        </div>
+      ) : (
+        <div className="flex items-center justify-between">
+          <p className="text-sm text-slate-500">
+            Showing{" "}
+            <span className="font-semibold text-slate-800">
+              {filteredFacilities.length}
+            </span>{" "}
+            of{" "}
+            <span className="font-semibold text-slate-800">
+              {facilities.length}
+            </span>{" "}
+            facilities
+          </p>
+        </div>
       )}
-
-      <div className="flex items-center justify-between">
-        <p className="text-sm text-slate-500">
-          Showing{" "}
-          <span className="font-semibold text-slate-800">
-            {filteredFacilities.length}
-          </span>{" "}
-          of{" "}
-          <span className="font-semibold text-slate-800">
-            {facilities.length}
-          </span>{" "}
-          facilities
-        </p>
-      </div>
 
       {/* =====================================================
           DESKTOP TABLE
@@ -659,7 +905,7 @@ export default function FacilityManagementPage() {
 
                         <p className="mt-1 flex items-center gap-1 text-xs text-slate-400">
                           <MapPin size={12} />
-                          {facility.location}
+                          {facility.location || "—"}
                         </p>
                       </div>
                     </div>
@@ -680,15 +926,11 @@ export default function FacilityManagementPage() {
                   </td>
 
                   <td className="px-5 py-4">
-                    <AvailabilityBadge
-                      status={facility.availability}
-                    />
+                    <AvailabilityBadge status={facility.availability} />
                   </td>
 
                   <td className="px-5 py-4">
-                    <AccessibilityBadge
-                      status={facility.accessibility}
-                    />
+                    <AccessibilityBadge status={facility.accessibility} />
                   </td>
 
                   <td className="px-5 py-4">
@@ -701,18 +943,14 @@ export default function FacilityManagementPage() {
                     <div className="flex justify-end gap-1">
                       <ActionButton
                         title="View"
-                        onClick={() =>
-                          openViewModal(facility)
-                        }
+                        onClick={() => openViewModal(facility)}
                       >
                         <Eye size={17} />
                       </ActionButton>
 
                       <ActionButton
                         title="Edit"
-                        onClick={() =>
-                          openEditModal(facility)
-                        }
+                        onClick={() => openEditModal(facility)}
                       >
                         <Pencil size={17} />
                       </ActionButton>
@@ -720,9 +958,7 @@ export default function FacilityManagementPage() {
                       <ActionButton
                         title="Delete"
                         danger
-                        onClick={() =>
-                          openDeleteModal(facility)
-                        }
+                        onClick={() => openDeleteModal(facility)}
                       >
                         <Trash2 size={17} />
                       </ActionButton>
@@ -731,12 +967,9 @@ export default function FacilityManagementPage() {
                 </tr>
               ))}
 
-              {filteredFacilities.length === 0 && (
+              {!loading && filteredFacilities.length === 0 && (
                 <tr>
-                  <td
-                    colSpan={7}
-                    className="px-5 py-16 text-center"
-                  >
+                  <td colSpan={7} className="px-5 py-16 text-center">
                     <EmptyState />
                   </td>
                 </tr>
@@ -773,7 +1006,7 @@ export default function FacilityManagementPage() {
 
                   <div className="mt-2 flex items-center gap-1 text-xs text-slate-400">
                     <MapPin size={12} />
-                    <span>{facility.location}</span>
+                    <span>{facility.location || "—"}</span>
                   </div>
                 </div>
               </div>
@@ -784,55 +1017,37 @@ export default function FacilityManagementPage() {
             </div>
 
             <div className="mt-4 grid grid-cols-2 gap-3">
-              <InfoBox
-                label="Station"
-                value={facility.station}
-              />
+              <InfoBox label="Station" value={facility.station} />
 
-              <InfoBox
-                label="Platform"
-                value={facility.platform || "—"}
-              />
+              <InfoBox label="Platform" value={facility.platform || "—"} />
 
               <InfoBox
                 label="Availability"
-                value={
-                  <AvailabilityBadge
-                    status={facility.availability}
-                  />
-                }
+                value={<AvailabilityBadge status={facility.availability} />}
               />
 
               <InfoBox
                 label="Accessibility"
                 value={
-                  <AccessibilityBadge
-                    status={facility.accessibility}
-                  />
+                  <AccessibilityBadge status={facility.accessibility} />
                 }
               />
             </div>
 
             <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
-              <VerificationBadge
-                status={facility.verificationStatus}
-              />
+              <VerificationBadge status={facility.verificationStatus} />
 
               <div className="flex gap-1">
                 <ActionButton
                   title="View"
-                  onClick={() =>
-                    openViewModal(facility)
-                  }
+                  onClick={() => openViewModal(facility)}
                 >
                   <Eye size={16} />
                 </ActionButton>
 
                 <ActionButton
                   title="Edit"
-                  onClick={() =>
-                    openEditModal(facility)
-                  }
+                  onClick={() => openEditModal(facility)}
                 >
                   <Pencil size={16} />
                 </ActionButton>
@@ -840,9 +1055,7 @@ export default function FacilityManagementPage() {
                 <ActionButton
                   title="Delete"
                   danger
-                  onClick={() =>
-                    openDeleteModal(facility)
-                  }
+                  onClick={() => openDeleteModal(facility)}
                 >
                   <Trash2 size={16} />
                 </ActionButton>
@@ -851,7 +1064,7 @@ export default function FacilityManagementPage() {
           </div>
         ))}
 
-        {filteredFacilities.length === 0 && (
+        {!loading && filteredFacilities.length === 0 && (
           <div className="rounded-2xl border border-slate-200 bg-white px-5 py-16 text-center shadow-sm">
             <EmptyState />
           </div>
@@ -864,14 +1077,10 @@ export default function FacilityManagementPage() {
 
       {(modal === "add" || modal === "edit") && (
         <Modal
-          title={
-            modal === "add"
-              ? "Add Facility"
-              : "Edit Facility"
-          }
+          title={modal === "add" ? "Add Facility" : "Edit Facility"}
           subtitle={
             modal === "add"
-              ? "Create a new station facility record."
+              ? "Create a new station facility record in PostgreSQL."
               : "Update facility information and verification."
           }
           onClose={closeModal}
@@ -887,34 +1096,24 @@ export default function FacilityManagementPage() {
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <FormField label="Station" required>
                   <select
-                    value={formData.station}
-                    onChange={(e) =>
-                      handleStationChange(e.target.value)
-                    }
+                    value={formData.stationId}
+                    onChange={(e) => handleStationChange(e.target.value)}
                     className={inputClass}
                   >
-                    {stationOptions.map((station) => (
-                      <option
-                        key={station.code}
-                        value={station.name}
-                      >
-                        {station.name} ({station.code})
+                    <option value="">Select Station</option>
+                    {stations.map((station) => (
+                      <option key={station.id} value={station.id}>
+                        {station.station_name} ({station.station_code})
                       </option>
                     ))}
                   </select>
                 </FormField>
 
-                <FormField
-                  label="Facility Type"
-                  required
-                >
+                <FormField label="Facility Type" required>
                   <select
                     value={formData.facilityType}
                     onChange={(e) =>
-                      updateField(
-                        "facilityType",
-                        e.target.value
-                      )
+                      updateField("facilityType", e.target.value)
                     }
                     className={inputClass}
                   >
@@ -926,17 +1125,11 @@ export default function FacilityManagementPage() {
                   </select>
                 </FormField>
 
-                <FormField
-                  label="Facility Name"
-                  required
-                >
+                <FormField label="Facility Name" required>
                   <input
                     value={formData.facilityName}
                     onChange={(e) =>
-                      updateField(
-                        "facilityName",
-                        e.target.value
-                      )
+                      updateField("facilityName", e.target.value)
                     }
                     placeholder="e.g. Platform 1 Drinking Water"
                     className={inputClass}
@@ -944,28 +1137,30 @@ export default function FacilityManagementPage() {
                 </FormField>
 
                 <FormField label="Platform">
-                  <input
-                    value={formData.platform}
-                    onChange={(e) =>
-                      updateField(
-                        "platform",
-                        e.target.value
-                      )
-                    }
-                    placeholder="e.g. Platform 1"
+                  <select
+                    value={formData.platformId}
+                    onChange={(e) => handlePlatformChange(e.target.value)}
                     className={inputClass}
-                  />
+                    disabled={!formData.stationId}
+                  >
+                    <option value="">
+                      {stationPlatforms.length > 0
+                        ? "Station-wide / No specific platform"
+                        : "No platforms found for this station"}
+                    </option>
+                    {stationPlatforms.map((pl) => (
+                      <option key={pl.id} value={pl.id}>
+                        Platform {pl.platform_number}
+                        {pl.name ? ` (${pl.name})` : ""}
+                      </option>
+                    ))}
+                  </select>
                 </FormField>
 
                 <FormField label="Location" required>
                   <input
                     value={formData.location}
-                    onChange={(e) =>
-                      updateField(
-                        "location",
-                        e.target.value
-                      )
-                    }
+                    onChange={(e) => updateField("location", e.target.value)}
                     placeholder="e.g. Near Main Entrance"
                     className={inputClass}
                   />
@@ -974,13 +1169,8 @@ export default function FacilityManagementPage() {
                 <FormField label="Source">
                   <input
                     value={formData.source}
-                    onChange={(e) =>
-                      updateField(
-                        "source",
-                        e.target.value
-                      )
-                    }
-                    placeholder="e.g. Station Survey"
+                    onChange={(e) => updateField("source", e.target.value)}
+                    placeholder="e.g. WCR Official Station Survey"
                     className={inputClass}
                   />
                 </FormField>
@@ -997,13 +1187,8 @@ export default function FacilityManagementPage() {
                 <FormField label="Latitude">
                   <input
                     value={formData.latitude}
-                    onChange={(e) =>
-                      updateField(
-                        "latitude",
-                        e.target.value
-                      )
-                    }
-                    placeholder="e.g. 23.2699"
+                    onChange={(e) => updateField("latitude", e.target.value)}
+                    placeholder="e.g. 24.5762"
                     className={inputClass}
                   />
                 </FormField>
@@ -1011,13 +1196,8 @@ export default function FacilityManagementPage() {
                 <FormField label="Longitude">
                   <input
                     value={formData.longitude}
-                    onChange={(e) =>
-                      updateField(
-                        "longitude",
-                        e.target.value
-                      )
-                    }
-                    placeholder="e.g. 77.4126"
+                    onChange={(e) => updateField("longitude", e.target.value)}
+                    placeholder="e.g. 80.8322"
                     className={inputClass}
                   />
                 </FormField>
@@ -1035,8 +1215,8 @@ export default function FacilityManagementPage() {
                   </p>
 
                   <p className="mt-1 text-xs leading-5 text-blue-700">
-                    These coordinates will later be used by
-                    Map Management and the Navigation Agent.
+                    These coordinates will be used by Map Management and the
+                    Navigation Agent.
                   </p>
                 </div>
               </div>
@@ -1060,12 +1240,8 @@ export default function FacilityManagementPage() {
                     }
                     className={inputClass}
                   >
-                    <option value="Available">
-                      Available
-                    </option>
-                    <option value="Unavailable">
-                      Unavailable
-                    </option>
+                    <option value="Available">Available</option>
+                    <option value="Unavailable">Unavailable</option>
                     <option value="Temporarily Closed">
                       Temporarily Closed
                     </option>
@@ -1078,21 +1254,16 @@ export default function FacilityManagementPage() {
                     onChange={(e) =>
                       updateField(
                         "accessibility",
-                        e.target
-                          .value as AccessibilityStatus
+                        e.target.value as AccessibilityStatus
                       )
                     }
                     className={inputClass}
                   >
-                    <option value="Accessible">
-                      Accessible
-                    </option>
+                    <option value="Accessible">Accessible</option>
                     <option value="Partially Accessible">
                       Partially Accessible
                     </option>
-                    <option value="Not Accessible">
-                      Not Accessible
-                    </option>
+                    <option value="Not Accessible">Not Accessible</option>
                   </select>
                 </FormField>
 
@@ -1101,10 +1272,7 @@ export default function FacilityManagementPage() {
                     type="time"
                     value={formData.openingTime}
                     onChange={(e) =>
-                      updateField(
-                        "openingTime",
-                        e.target.value
-                      )
+                      updateField("openingTime", e.target.value)
                     }
                     className={inputClass}
                   />
@@ -1115,10 +1283,7 @@ export default function FacilityManagementPage() {
                     type="time"
                     value={formData.closingTime}
                     onChange={(e) =>
-                      updateField(
-                        "closingTime",
-                        e.target.value
-                      )
+                      updateField("closingTime", e.target.value)
                     }
                     className={inputClass}
                   />
@@ -1134,12 +1299,7 @@ export default function FacilityManagementPage() {
             >
               <textarea
                 value={formData.description}
-                onChange={(e) =>
-                  updateField(
-                    "description",
-                    e.target.value
-                  )
-                }
+                onChange={(e) => updateField("description", e.target.value)}
                 rows={4}
                 placeholder="Enter facility description..."
                 className={`${inputClass} resize-none`}
@@ -1159,21 +1319,14 @@ export default function FacilityManagementPage() {
                     onChange={(e) =>
                       updateField(
                         "verificationStatus",
-                        e.target
-                          .value as VerificationStatus
+                        e.target.value as VerificationStatus
                       )
                     }
                     className={inputClass}
                   >
-                    <option value="Pending">
-                      Pending
-                    </option>
-                    <option value="Verified">
-                      Verified
-                    </option>
-                    <option value="Rejected">
-                      Rejected
-                    </option>
+                    <option value="Pending">Pending</option>
+                    <option value="Verified">Verified</option>
+                    <option value="Rejected">Rejected</option>
                   </select>
                 </FormField>
 
@@ -1181,13 +1334,8 @@ export default function FacilityManagementPage() {
                   <input
                     type="date"
                     value={formData.lastVerified}
-                    onChange={(e) =>
-                      updateField(
-                        "lastVerified",
-                        e.target.value
-                      )
-                    }
-                    className={inputClass}
+                    disabled
+                    className={`${inputClass} cursor-not-allowed opacity-70`}
                   />
                 </FormField>
               </div>
@@ -1198,20 +1346,28 @@ export default function FacilityManagementPage() {
             <div className="flex flex-col-reverse gap-3 border-t border-slate-100 pt-5 sm:flex-row sm:justify-end">
               <button
                 onClick={closeModal}
-                className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
+                disabled={saving}
+                className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
               >
                 Cancel
               </button>
 
               <button
                 onClick={handleSave}
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-700"
+                disabled={saving}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-700 disabled:opacity-50"
               >
-                <Save size={17} />
+                {saving ? (
+                  <Loader2 size={17} className="animate-spin" />
+                ) : (
+                  <Save size={17} />
+                )}
 
-                {modal === "add"
-                  ? "Add Facility"
-                  : "Save Changes"}
+                {saving
+                  ? "Saving..."
+                  : modal === "add"
+                    ? "Add Facility"
+                    : "Save Changes"}
               </button>
             </div>
           </div>
@@ -1230,8 +1386,6 @@ export default function FacilityManagementPage() {
           size="xl"
         >
           <div className="space-y-6">
-            {/* HEADER */}
-
             <div className="flex flex-col gap-4 rounded-2xl border border-blue-100 bg-blue-50 p-5 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex items-center gap-4">
                 <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white text-blue-600 shadow-sm">
@@ -1250,13 +1404,9 @@ export default function FacilityManagementPage() {
               </div>
 
               <VerificationBadge
-                status={
-                  selectedFacility.verificationStatus
-                }
+                status={selectedFacility.verificationStatus}
               />
             </div>
-
-            {/* INFO GRID */}
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <DetailBox
@@ -1266,14 +1416,12 @@ export default function FacilityManagementPage() {
 
               <DetailBox
                 label="Platform"
-                value={
-                  selectedFacility.platform || "—"
-                }
+                value={selectedFacility.platform || "—"}
               />
 
               <DetailBox
                 label="Location"
-                value={selectedFacility.location}
+                value={selectedFacility.location || "—"}
               />
 
               <DetailBox
@@ -1283,35 +1431,29 @@ export default function FacilityManagementPage() {
 
               <DetailBox
                 label="Latitude"
-                value={
-                  selectedFacility.latitude || "—"
-                }
+                value={selectedFacility.latitude || "—"}
               />
 
               <DetailBox
                 label="Longitude"
-                value={
-                  selectedFacility.longitude || "—"
-                }
+                value={selectedFacility.longitude || "—"}
               />
 
               <DetailBox
                 label="Opening Time"
-                value={selectedFacility.openingTime}
+                value={selectedFacility.openingTime || "—"}
               />
 
               <DetailBox
                 label="Closing Time"
-                value={selectedFacility.closingTime}
+                value={selectedFacility.closingTime || "—"}
               />
 
               <DetailBox
                 label="Last Verified"
-                value={selectedFacility.lastVerified}
+                value={selectedFacility.lastVerified || "—"}
               />
             </div>
-
-            {/* STATUS */}
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="rounded-xl border border-slate-200 p-4">
@@ -1319,9 +1461,7 @@ export default function FacilityManagementPage() {
                   Availability
                 </p>
 
-                <AvailabilityBadge
-                  status={selectedFacility.availability}
-                />
+                <AvailabilityBadge status={selectedFacility.availability} />
               </div>
 
               <div className="rounded-xl border border-slate-200 p-4">
@@ -1335,16 +1475,13 @@ export default function FacilityManagementPage() {
               </div>
             </div>
 
-            {/* DESCRIPTION */}
-
             <div className="rounded-xl border border-slate-200 p-4">
               <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
                 Description
               </p>
 
               <p className="text-sm leading-6 text-slate-700">
-                {selectedFacility.description ||
-                  "No description available."}
+                {selectedFacility.description || "No description available."}
               </p>
             </div>
 
@@ -1384,28 +1521,33 @@ export default function FacilityManagementPage() {
             </h3>
 
             <p className="mt-2 text-sm leading-6 text-slate-500">
-              Are you sure you want to delete{" "}
+              Are you sure you want to permanently delete{" "}
               <span className="font-semibold text-slate-700">
                 {selectedFacility.facilityName}
-              </span>
-              ? This facility record will be removed from
-              the current admin view.
+              </span>{" "}
+              from the database?
             </p>
 
             <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-center">
               <button
                 onClick={closeModal}
-                className="rounded-xl border border-slate-200 px-5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
+                disabled={saving}
+                className="rounded-xl border border-slate-200 px-5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
               >
                 Cancel
               </button>
 
               <button
                 onClick={handleDelete}
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-red-700"
+                disabled={saving}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-red-700 disabled:opacity-50"
               >
-                <Trash2 size={17} />
-                Delete Facility
+                {saving ? (
+                  <Loader2 size={17} className="animate-spin" />
+                ) : (
+                  <Trash2 size={17} />
+                )}
+                {saving ? "Deleting..." : "Delete Facility"}
               </button>
             </div>
           </div>
@@ -1422,10 +1564,6 @@ export default function FacilityManagementPage() {
 const inputClass =
   "w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-100";
 
-/* =========================================================
-   SUMMARY CARD
-========================================================= */
-
 function SummaryCard({
   title,
   value,
@@ -1441,17 +1579,13 @@ function SummaryCard({
     <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md">
       <div className="flex items-start justify-between">
         <div>
-          <p className="text-sm font-medium text-slate-500">
-            {title}
-          </p>
+          <p className="text-sm font-medium text-slate-500">{title}</p>
 
           <p className="mt-2 text-3xl font-bold tracking-tight text-slate-900">
             {value}
           </p>
 
-          <p className="mt-1 text-xs text-slate-400">
-            {description}
-          </p>
+          <p className="mt-1 text-xs text-slate-400">{description}</p>
         </div>
 
         <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
@@ -1461,10 +1595,6 @@ function SummaryCard({
     </div>
   );
 }
-
-/* =========================================================
-   FILTER SELECT
-========================================================= */
 
 function FilterSelect({
   label,
@@ -1492,10 +1622,7 @@ function FilterSelect({
         className={inputClass}
       >
         {options.map((option) => (
-          <option
-            key={option.value}
-            value={option.value}
-          >
+          <option key={option.value} value={option.value}>
             {option.label}
           </option>
         ))}
@@ -1503,10 +1630,6 @@ function FilterSelect({
     </div>
   );
 }
-
-/* =========================================================
-   FORM SECTION
-========================================================= */
 
 function FormSection({
   title,
@@ -1520,23 +1643,15 @@ function FormSection({
   return (
     <section>
       <div className="mb-4">
-        <h3 className="text-sm font-bold text-slate-900">
-          {title}
-        </h3>
+        <h3 className="text-sm font-bold text-slate-900">{title}</h3>
 
-        <p className="mt-1 text-xs text-slate-500">
-          {description}
-        </p>
+        <p className="mt-1 text-xs text-slate-500">{description}</p>
       </div>
 
       {children}
     </section>
   );
 }
-
-/* =========================================================
-   FORM FIELD
-========================================================= */
 
 function FormField({
   label,
@@ -1552,9 +1667,7 @@ function FormField({
       <label className="mb-1.5 block text-sm font-semibold text-slate-700">
         {label}
 
-        {required && (
-          <span className="ml-1 text-red-500">*</span>
-        )}
+        {required && <span className="ml-1 text-red-500">*</span>}
       </label>
 
       {children}
@@ -1562,50 +1675,34 @@ function FormField({
   );
 }
 
-/* =========================================================
-   BADGES
-========================================================= */
-
-function AvailabilityBadge({
-  status,
-}: {
-  status: Availability;
-}) {
+function AvailabilityBadge({ status }: { status: Availability }) {
   const styles: Record<Availability, string> = {
-    Available:
-      "bg-emerald-50 text-emerald-700 border-emerald-100",
-    Unavailable:
-      "bg-red-50 text-red-700 border-red-100",
-    "Temporarily Closed":
-      "bg-amber-50 text-amber-700 border-amber-100",
+    Available: "bg-emerald-50 text-emerald-700 border-emerald-100",
+    Unavailable: "bg-red-50 text-red-700 border-red-100",
+    "Temporarily Closed": "bg-amber-50 text-amber-700 border-amber-100",
   };
 
   return (
     <span
-      className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-semibold ${styles[status]}`}
+      className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-semibold ${styles[status] || styles.Available
+        }`}
     >
       {status}
     </span>
   );
 }
 
-function AccessibilityBadge({
-  status,
-}: {
-  status: AccessibilityStatus;
-}) {
+function AccessibilityBadge({ status }: { status: AccessibilityStatus }) {
   const styles: Record<AccessibilityStatus, string> = {
-    Accessible:
-      "bg-blue-50 text-blue-700 border-blue-100",
-    "Partially Accessible":
-      "bg-amber-50 text-amber-700 border-amber-100",
-    "Not Accessible":
-      "bg-slate-100 text-slate-600 border-slate-200",
+    Accessible: "bg-blue-50 text-blue-700 border-blue-100",
+    "Partially Accessible": "bg-amber-50 text-amber-700 border-amber-100",
+    "Not Accessible": "bg-slate-100 text-slate-600 border-slate-200",
   };
 
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-semibold ${styles[status]}`}
+      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-semibold ${styles[status] || styles["Not Accessible"]
+        }`}
     >
       <Accessibility size={12} />
       {status}
@@ -1613,44 +1710,28 @@ function AccessibilityBadge({
   );
 }
 
-function VerificationBadge({
-  status,
-}: {
-  status: VerificationStatus;
-}) {
+function VerificationBadge({ status }: { status: VerificationStatus }) {
   const styles: Record<VerificationStatus, string> = {
-    Verified:
-      "bg-emerald-50 text-emerald-700 border-emerald-100",
-    Pending:
-      "bg-amber-50 text-amber-700 border-amber-100",
-    Rejected:
-      "bg-red-50 text-red-700 border-red-100",
+    Verified: "bg-emerald-50 text-emerald-700 border-emerald-100",
+    Pending: "bg-amber-50 text-amber-700 border-amber-100",
+    Rejected: "bg-red-50 text-red-700 border-red-100",
   };
 
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-semibold ${styles[status]}`}
+      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-semibold ${styles[status] || styles.Pending
+        }`}
     >
-      {status === "Verified" && (
-        <CheckCircle2 size={12} />
-      )}
+      {status === "Verified" && <CheckCircle2 size={12} />}
 
-      {status === "Pending" && (
-        <Clock3 size={12} />
-      )}
+      {status === "Pending" && <Clock3 size={12} />}
 
-      {status === "Rejected" && (
-        <AlertCircle size={12} />
-      )}
+      {status === "Rejected" && <AlertCircle size={12} />}
 
       {status}
     </span>
   );
 }
-
-/* =========================================================
-   ACTION BUTTON
-========================================================= */
 
 function ActionButton({
   title,
@@ -1667,20 +1748,15 @@ function ActionButton({
     <button
       title={title}
       onClick={onClick}
-      className={`flex h-9 w-9 items-center justify-center rounded-lg transition ${
-        danger
+      className={`flex h-9 w-9 items-center justify-center rounded-lg transition ${danger
           ? "text-slate-400 hover:bg-red-50 hover:text-red-600"
           : "text-slate-400 hover:bg-blue-50 hover:text-blue-600"
-      }`}
+        }`}
     >
       {children}
     </button>
   );
 }
-
-/* =========================================================
-   INFO BOX
-========================================================= */
 
 function InfoBox({
   label,
@@ -1695,24 +1771,12 @@ function InfoBox({
         {label}
       </p>
 
-      <div className="mt-1 text-sm font-medium text-slate-700">
-        {value}
-      </div>
+      <div className="mt-1 text-sm font-medium text-slate-700">{value}</div>
     </div>
   );
 }
 
-/* =========================================================
-   DETAIL BOX
-========================================================= */
-
-function DetailBox({
-  label,
-  value,
-}: {
-  label: string;
-  value: string;
-}) {
+function DetailBox({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-xl border border-slate-200 p-4">
       <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
@@ -1726,10 +1790,6 @@ function DetailBox({
   );
 }
 
-/* =========================================================
-   EMPTY STATE
-========================================================= */
-
 function EmptyState() {
   return (
     <div className="flex flex-col items-center justify-center">
@@ -1742,16 +1802,12 @@ function EmptyState() {
       </h3>
 
       <p className="mt-1 max-w-sm text-xs text-slate-500">
-        Try changing your search or filters to find
-        facility records.
+        Try changing your search or filters, or add a new facility to
+        PostgreSQL.
       </p>
     </div>
   );
 }
-
-/* =========================================================
-   MODAL
-========================================================= */
 
 function Modal({
   title,
@@ -1782,18 +1838,12 @@ function Modal({
       <div
         className={`relative flex max-h-[92vh] w-full ${widthClasses[size]} flex-col overflow-hidden rounded-2xl bg-white shadow-2xl`}
       >
-        {/* MODAL HEADER */}
-
         <div className="flex shrink-0 items-start justify-between border-b border-slate-100 px-5 py-4 sm:px-6">
           <div className="pr-4">
-            <h2 className="text-lg font-bold text-slate-900">
-              {title}
-            </h2>
+            <h2 className="text-lg font-bold text-slate-900">{title}</h2>
 
             {subtitle && (
-              <p className="mt-1 text-xs text-slate-500">
-                {subtitle}
-              </p>
+              <p className="mt-1 text-xs text-slate-500">{subtitle}</p>
             )}
           </div>
 
@@ -1805,11 +1855,7 @@ function Modal({
           </button>
         </div>
 
-        {/* MODAL BODY */}
-
-        <div className="overflow-y-auto p-5 sm:p-6">
-          {children}
-        </div>
+        <div className="overflow-y-auto p-5 sm:p-6">{children}</div>
       </div>
     </div>
   );

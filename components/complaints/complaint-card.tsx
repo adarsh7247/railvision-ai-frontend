@@ -4,7 +4,7 @@ import { Complaint } from '@/types/complaint';
 import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { ArrowRight, Clock, MapPin, AlertTriangle } from 'lucide-react';
+import { ArrowRight, Clock, MapPin } from 'lucide-react';
 
 interface ComplaintCardProps {
   complaint: Complaint;
@@ -14,25 +14,53 @@ export function ComplaintCard({ complaint }: ComplaintCardProps) {
   const getStatusBadge = () => {
     switch (complaint.status) {
       case 'resolved':
-        return <Badge variant="success" size="sm">RESOLVED</Badge>;
+        return (
+          <Badge variant="success" size="sm">
+            RESOLVED
+          </Badge>
+        );
+
       case 'in_progress':
-        return <Badge variant="rail" size="sm">IN PROGRESS</Badge>;
-      case 'assigned':
-        return <Badge variant="secondary" size="sm">ASSIGNED</Badge>;
-      case 'acknowledged':
-        return <Badge variant="outline" size="sm">ACKNOWLEDGED</Badge>;
+        return (
+          <Badge variant="rail" size="sm">
+            IN PROGRESS
+          </Badge>
+        );
+
+      case 'under_review':
+        return (
+          <Badge variant="outline" size="sm">
+            UNDER REVIEW
+          </Badge>
+        );
+
+      case 'submitted':
       default:
-        return <Badge variant="warning" size="sm">SUBMITTED</Badge>;
+        return (
+          <Badge variant="warning" size="sm">
+            SUBMITTED
+          </Badge>
+        );
     }
   };
 
   const getUrgencyBadge = () => {
     if (complaint.urgency === 'emergency') {
-      return <Badge variant="danger" size="sm">EMERGENCY</Badge>;
+      return (
+        <Badge variant="danger" size="sm">
+          EMERGENCY
+        </Badge>
+      );
     }
-    if (complaint.urgency === 'urgent') {
-      return <Badge variant="warning" size="sm">URGENT</Badge>;
+
+    if (complaint.urgency === 'high') {
+      return (
+        <Badge variant="warning" size="sm">
+          HIGH PRIORITY
+        </Badge>
+      );
     }
+
     return null;
   };
 
@@ -42,15 +70,17 @@ export function ComplaintCard({ complaint }: ComplaintCardProps) {
         <div className="flex items-start justify-between gap-2 mb-2">
           <div className="flex items-center gap-2">
             <span className="font-mono text-xs font-bold text-slate-800 dark:text-slate-200">
-              {complaint.trackingId}
+              {complaint.trackingId || complaint.trackingNumber}
             </span>
+
             {getUrgencyBadge()}
           </div>
+
           {getStatusBadge()}
         </div>
 
         <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 mt-1">
-          {complaint.title}
+          {complaint.title || 'Railway Complaint'}
         </h3>
 
         <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 line-clamp-2 leading-relaxed">
@@ -60,12 +90,16 @@ export function ComplaintCard({ complaint }: ComplaintCardProps) {
         <div className="mt-3 space-y-1 text-xs text-slate-500 dark:text-slate-400">
           <div className="flex items-center gap-1.5">
             <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+
             <span className="truncate">
-              {complaint.stationName} ({complaint.stationCode}) • Platform {complaint.platform || 'General'}
+              {complaint.stationName} ({complaint.stationCode}) • Platform{' '}
+              {complaint.platform ?? complaint.platformNumber ?? 'General'}
             </span>
           </div>
+
           <div className="flex items-center gap-1.5">
             <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+
             <span>Logged {complaint.createdAt}</span>
           </div>
         </div>

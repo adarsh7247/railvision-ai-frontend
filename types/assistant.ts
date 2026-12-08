@@ -1,12 +1,11 @@
 export type MessageRole = 'user' | 'assistant' | 'system';
 
 export interface SourceDocumentReference {
-  id: string;
+  source: string;
   title: string;
   category: string;
-  excerpt: string;
-  urlOrId: string;
-  confidenceScore?: number;
+  source_url: string;
+  effective_date: string;
 }
 
 export interface AssistantAction {

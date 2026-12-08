@@ -38,38 +38,26 @@ const menuItems = [
     href: "/Admin/stations",
     icon: Building2,
   },
-  {
-    name: "Platforms",
-    href: "/Admin/platforms",
-    icon: Layers,
-  },
+
   {
     name: "Facilities",
     href: "/Admin/facilities",
     icon: MapPin,
   },
-  {
-    name: "Navigation",
-    href: "/Admin/navigation",
-    icon: Navigation,
-  },
+
   {
     name: "RAG Documents",
     href: "/Admin/documents",
     icon: FileText,
   },
-  {
-    name: "Document Verification",
-    href: "/Admin/document-verification",
-    icon: ShieldCheck,
-  },
-  
+
+
   {
     name: "Users",
     href: "/Admin/users",
     icon: Users,
   },
- 
+
 
 ];
 
@@ -84,15 +72,15 @@ export default function AdminSidebar({
 
 
   const handleLogout = () => {
-  localStorage.removeItem("isAdmin");
-  localStorage.removeItem("adminUser");
+    localStorage.removeItem("isAdmin");
+    localStorage.removeItem("adminUser");
 
-  sessionStorage.clear();
+    sessionStorage.clear();
 
-  setIsOpen(false);
+    setIsOpen(false);
 
-  router.push("/Admin/login");
-};
+    router.push("/Admin/login");
+  };
 
   return (
     <>
@@ -117,10 +105,9 @@ export default function AdminSidebar({
 
           ${isCollapsed ? "w-16" : "w-64"}
 
-          ${
-            isOpen
-              ? "translate-x-0"
-              : "-translate-x-full lg:translate-x-0"
+          ${isOpen
+            ? "translate-x-0"
+            : "-translate-x-full lg:translate-x-0"
           }
         `}
       >
@@ -132,10 +119,9 @@ export default function AdminSidebar({
             flex h-16 shrink-0 items-center
             border-b border-slate-800
 
-            ${
-              isCollapsed
-                ? "justify-center px-2"
-                : "justify-between px-4"
+            ${isCollapsed
+              ? "justify-center px-2"
+              : "justify-between px-4"
             }
           `}
         >
@@ -264,16 +250,14 @@ export default function AdminSidebar({
                       text-sm font-medium
                       transition-all duration-200
 
-                      ${
-                        isCollapsed
-                          ? "h-11 justify-center px-0"
-                          : "gap-3 px-3 py-2.5"
+                      ${isCollapsed
+                        ? "h-11 justify-center px-0"
+                        : "gap-3 px-3 py-2.5"
                       }
 
-                      ${
-                        isActive
-                          ? "bg-blue-600 text-white shadow-md shadow-blue-900/20"
-                          : "text-slate-400 hover:bg-slate-800 hover:text-white"
+                      ${isActive
+                        ? "bg-blue-600 text-white shadow-md shadow-blue-900/20"
+                        : "text-slate-400 hover:bg-slate-800 hover:text-white"
                       }
                     `}
                   >
@@ -281,10 +265,9 @@ export default function AdminSidebar({
                       className={`
                         h-5 w-5 shrink-0
 
-                        ${
-                          isActive
-                            ? "text-white"
-                            : "text-slate-500 group-hover:text-slate-300"
+                        ${isActive
+                          ? "text-white"
+                          : "text-slate-500 group-hover:text-slate-300"
                         }
                       `}
                     />
@@ -346,22 +329,21 @@ export default function AdminSidebar({
         <div className="shrink-0 border-t border-slate-800 p-2">
           <div className="group relative">
             <button
-  type="button"
-  onClick={handleLogout}
-  className={`
+              type="button"
+              onClick={handleLogout}
+              className={`
     flex w-full items-center rounded-lg
     text-sm font-medium
     text-slate-400
     transition-colors
     hover:bg-slate-800
     hover:text-rose-400
-    ${
-      isCollapsed
-        ? "h-11 justify-center px-0"
-        : "gap-3 px-3 py-2.5"
-    }
+    ${isCollapsed
+                  ? "h-11 justify-center px-0"
+                  : "gap-3 px-3 py-2.5"
+                }
   `}
->
+            >
               <LogOut className="h-5 w-5 shrink-0" />
 
               {!isCollapsed && (
